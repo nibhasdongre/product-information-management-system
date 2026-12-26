@@ -6,6 +6,7 @@ import Gate from "@/components/Gate";
 import { ProductImage } from "@/components/ProductCard";
 import SiteHeader from "@/components/SiteHeader";
 import { useApp } from "@/lib/app";
+import { buildDeck, type DeckFile } from "@/lib/deck";
 import { call, money, type Card } from "@/lib/supabase";
 
 export default function WishlistPage() {
@@ -20,10 +21,11 @@ export default function WishlistPage() {
 }
 
 function Wishlist() {
-  const { setWishlistIds } = useApp();
+  const { me, setWishlistIds } = useApp();
   const [items, setItems] = useState<Card[] | null>(null);
   const [error, setError] = useState("");
   const [soon, setSoon] = useState("");
+  const [deck, setDeck] = useState<{ busy: boolean; files: (DeckFile & { url: string })[] }>({ busy: false, files: [] });
 
   useEffect(() => {
     call<{ items: Card[] }>("sf_wishlist")
@@ -49,6 +51,25 @@ function Wishlist() {
       const updated = await call<Card>("sf_wishlist_update", { pid: item.product_id, qty, note });
       setItems((cur) => (cur ?? []).map((i) => (i.product_id === item.product_id ? updated : i)));
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+  }
+
+  async function downloadDeck() {
+    if (!items?.length || deck.busy) return;
+    setError("");
+    deck.files.forEach((f) => URL.revokeObjectURL(f.url));
+    setDeck({ busy: true, files: [] });
+    try {
+      const files = (await buildDeck(items, me?.company ?? null)).map((f) => ({ ...f, url: URL.createObjectURL(f.blob) }));
+      setDeck({ busy: false, files });
+      // Start each download; the links below stay in case the browser blocks more than one.
+      for (const [i, f] of files.entries()) setTimeout(() => {
+        const a = document.createElement("a");
+        a.href = f.url; a.download = f.name; a.click();
+      }, i * 800);
+    } catch (e) {
+      setDeck({ busy: false, files: [] });
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }
 
   const withQty = items?.filter((i) => i.quantity).length ?? 0;
@@ -98,7 +119,11 @@ function Wishlist() {
       <aside className="wl-summary" aria-label="Wishlist summary">
         <h2>{items ? `${items.length} product${items.length === 1 ? "" : "s"}` : "Wishlist"}</h2>
         {items && items.length > 0 && <p style={{ color: "var(--ink-soft)" }}>{withQty} of {items.length} have a quantity.</p>}
-        <button className="btn ink" aria-disabled={!items?.length} onClick={() => items?.length && setSoon("Downloading a deck is not available yet. We will switch it on soon.")}>Get PPT</button>
+        <button className="btn ink" aria-disabled={!items?.length || deck.busy} onClick={() => void downloadDeck()}>{deck.busy ? "Preparing deck…" : "Download deck"}</button>
+        {deck.files.length > 1 && <p className="soon" role="status">The deck is in {deck.files.length} files of up to 5 MB each. If only one downloaded, use the links below.</p>}
+        {deck.files.length > 1 && deck.files.map((f) => (
+          <a key={f.name} className="link" href={f.url} download={f.name}>{f.name} ({(f.blob.size / 1e6).toFixed(1)} MB)</a>
+        ))}
         <button className="btn gold" aria-disabled={!items?.length} onClick={() => items?.length && setSoon("Asking for a quote from here is not available yet. For now, write to hello@4syz.com with your list.")}>Ask for quote</button>
         {soon && <p className="soon" role="status">{soon}</p>}
         <Link className="link" href="/catalogue">Keep browsing</Link>

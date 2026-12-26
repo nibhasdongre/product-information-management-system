@@ -71,7 +71,7 @@ def users(conn):
     ids["stranger"] = uuid.uuid4()       # signed in, but never given a role
     conn.execute("insert into auth.users (id, email) values (%s, %s)", (ids["stranger"], f"stranger-{ids['stranger'].hex[:8]}@t.example"))
     yield ids
-    for table in ("review_edit", "review_page_seen", "review"):
+    for table in ("document_share", "review_edit", "review_page_seen", "review"):
         conn.execute(f"delete from {table}")
     conn.execute("delete from auth.users where id = any(%s)", (list(ids.values()),))
 
@@ -91,10 +91,14 @@ def add_catalog(conn, name, pages, statuses):
 
 
 @pytest.fixture
-def cat(conn):
-    """A 4-page catalogue: page 1 has two products, page 2 one, page 3 is non-product, page 4 failed."""
+def cat(conn, users):
+    """A 4-page catalogue: page 1 has two products, page 2 one, page 3 is non-product, page 4 failed.
+    r1, r2 and r3 are shared on it with permission 'review' (a document nobody shares is invisible to them)."""
     cid, ex = add_catalog(conn, "Acme", 4, {1: ("ok", "product"), 2: ("ok", "product"),
                                             3: ("ok", "non_product"), 4: ("error", None)})
+    for who in ("r1", "r2", "r3"):
+        conn.execute("insert into document_share (catalog_id, user_id, permission, granted_by) "
+                     "values (%s, %s, 'review', %s)", (cid, users[who], users["admin"]))
     def product(page, pos, name, price, path):
         return conn.execute("insert into product (extraction_id, position, product_name, price_amount, cropped_path) "
                             "values (%s, %s, %s, %s, %s) returning product_id", (ex[page], pos, name, price, path)).fetchone()[0]
@@ -170,7 +174,7 @@ def test_me_says_who_you_are(conn, users):
 
 def test_the_list_shows_state_and_what_you_can_open(conn, users, cat):
     add_catalog(conn, "Late", 3, {1: ("ok", "product"), 2: ("submitted", None)})        # page 3 not even submitted
-    by_name = {c["catalog_name"]: c for c in api(conn, users["r1"], "rv_list_catalogs")}
+    by_name = {c["catalog_name"]: c for c in api(conn, users["admin"], "rv_list_catalogs")}   # admins see every catalogue
     assert by_name["Late"]["state"] == "not_ready" and by_name["Late"]["can_open"] is False
     assert by_name["Acme"]["state"] == "level_1_open" and by_name["Acme"]["can_open"] is True
     api(conn, users["r1"], "rv_open", cat["cid"])
@@ -178,33 +182,41 @@ def test_the_list_shows_state_and_what_you_can_open(conn, users, cat):
     theirs = {c["catalog_name"]: c for c in api(conn, users["r2"], "rv_list_catalogs")}["Acme"]
     assert mine["state"] == theirs["state"] == "level_1_in_progress"
     assert mine["mine"] is True and mine["can_open"] is True
-    assert theirs["can_open"] is False and "another reviewer" in theirs["blocked_reason"]
+    assert theirs["action"] == "takeover" and theirs["can_open"] is True and theirs["mine"] is False
     assert theirs["level_1_by"] == "r1@t.example"
 
 
 def test_open_refuses_unready_and_unknown_catalogues(conn, users, cat):
     late, _ = add_catalog(conn, "Late", 2, {1: ("ok", "product"), 2: ("reserved", None)})
     with fails("not ready for review"):
-        api(conn, users["r1"], "rv_open", late)
+        api(conn, users["admin"], "rv_open", late)
     with fails("unknown catalogue"):
-        api(conn, users["r1"], "rv_open", 987654321)
+        api(conn, users["admin"], "rv_open", 987654321)
     nopages = conn.execute("insert into catalog (catalog_name, brand_id, file_sha256, storage_path) "
                            "values ('NoCount', (select brand_id from brand limit 1), %s, 'p') returning catalog_id",
                            (uuid.uuid4().hex * 2,)).fetchone()[0]
     with fails("not ready for review"):
-        api(conn, users["r1"], "rv_open", nopages)
+        api(conn, users["admin"], "rv_open", nopages)
 
 
 def test_open_claims_level_1_once_and_resumes_for_the_same_person(conn, users, cat):
     first = api(conn, users["r1"], "rv_open", cat["cid"])
     assert first["level"] == 1 and first["page_count"] == 4 and first["storage_path"] == "pdfs/x.pdf"
     assert api(conn, users["r1"], "rv_open", cat["cid"])["level"] == 1          # resume, not a second claim
-    with fails("Level 1 is being done by another reviewer"):
-        api(conn, users["r2"], "rv_open", cat["cid"])
     assert conn.execute("select count(*) from review_log where action = 'claim'").fetchone()[0] == 1
 
 
-def test_two_people_opening_at_once_only_one_wins(conn, users, cat):
+def test_a_shared_reviewer_takes_over_a_level_and_it_is_logged(conn, users, cat):
+    api(conn, users["r1"], "rv_open", cat["cid"])
+    assert api(conn, users["r2"], "rv_open", cat["cid"])["level"] == 1
+    assert conn.execute("select reviewer_1_id from review").fetchone()[0] == users["r2"]
+    takeover = conn.execute("select user_id, detail from review_log where action = 'takeover'").fetchone()
+    assert takeover[0] == users["r2"] and takeover[1]["held_by"] == str(users["r1"])
+    with fails("have not opened level 1", InsufficientPrivilege):
+        api(conn, users["r1"], "rv_get_page", cat["cid"], 1, 1)      # the old holder has lost it
+
+
+def test_two_people_opening_at_once_leave_one_claim_and_one_takeover(conn, users, cat):
     barrier = threading.Barrier(2)
     outcome = {}
 
@@ -220,7 +232,9 @@ def test_two_people_opening_at_once_only_one_wins(conn, users, cat):
     threads = [threading.Thread(target=worker, args=(n,)) for n in ("r1", "r2")]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    assert sorted(outcome.values()) == ["blocked", "won"]
+    assert sorted(outcome.values()) == ["won", "won"]
+    assert conn.execute("select count(*) from review_log where action = 'claim'").fetchone()[0] == 1
+    assert conn.execute("select count(*) from review_log where action = 'takeover'").fetchone()[0] == 1
 
 
 # ---- looking at pages ---------------------------------------------------------------------------
@@ -524,14 +538,13 @@ def test_the_audit_log_cannot_be_changed(conn, users, cat):
 
 def test_level_2_waits_for_level_1_and_needs_a_different_person(conn, users, cat):
     api(conn, users["r1"], "rv_open", cat["cid"])
-    with fails("Level 1 is being done by another reviewer"):
-        api(conn, users["r2"], "rv_open", cat["cid"])
     view_all(conn, users["r1"], cat["cid"], 1)
     api(conn, users["r1"], "rv_finish", cat["cid"], 1)
     with fails("different person than Level 1"):
         api(conn, users["r1"], "rv_open", cat["cid"])
     listed = {c["catalog_name"]: c for c in api(conn, users["r1"], "rv_list_catalogs")}["Acme"]
     assert listed["state"] == "level_2_open" and listed["can_open"] is False
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r2"])
     assert api(conn, users["r2"], "rv_open", cat["cid"])["level"] == 2
 
 
@@ -541,6 +554,7 @@ def test_level_2_sees_level_1_results_and_can_change_them(conn, users, cat):
     view_all(conn, users["r1"], cat["cid"], 1)
     api(conn, users["r1"], "rv_finish", cat["cid"], 1)
 
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r2"])
     assert api(conn, users["r2"], "rv_open", cat["cid"])["pages_seen"] == 0                # a full pass again
     cup = api(conn, users["r2"], "rv_get_page", cat["cid"], 2, 1)["products"][0]
     assert cup["product_name"] == "Cup L1" and cup["crop"] == {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}   # the screen can draw it
@@ -563,6 +577,7 @@ def test_level_1_drafts_do_not_leak_into_level_2(conn, users, cat):
     api(conn, users["r1"], "rv_open", cat["cid"])
     view_all(conn, users["r1"], cat["cid"], 1)
     api(conn, users["r1"], "rv_finish", cat["cid"], 1)
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r2"])
     api(conn, users["r2"], "rv_open", cat["cid"])
     api(conn, users["r2"], "rv_save_product", cat["cid"], 2, cat["cup"], None, {"product_name": "Draft L2"})
     assert api(conn, users["r2"], "rv_progress", cat["cid"], 2)["edit_count"] == 1
@@ -605,10 +620,12 @@ def test_release_refuses_levels_that_are_not_open(conn, users, cat):
 
 def test_after_a_release_the_person_who_did_level_1_is_still_blocked_from_level_2(conn, users, cat):
     level_1_done(conn, users, cat["cid"])
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r2"])
     api(conn, users["r2"], "rv_open", cat["cid"])
     api(conn, users["r2"], "rv_release", cat["cid"], 2)
     with fails("different person than Level 1"):
         api(conn, users["r1"], "rv_open", cat["cid"])
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r3"])
     assert api(conn, users["r3"], "rv_open", cat["cid"])["level"] == 2
 
 
@@ -674,11 +691,12 @@ def test_the_audit_names_who_did_what(conn, users, cat):
     api(conn, users["r1"], "rv_save_product", cat["cid"], 1, cat["cup"], None, {"product_name": "Cup 2"})
     view_all(conn, users["r1"], cat["cid"], 1)
     api(conn, users["r1"], "rv_finish", cat["cid"], 1)
+    api(conn, users["admin"], "admin_assign_level2", cat["cid"], users["r2"])
     api(conn, users["r2"], "rv_open", cat["cid"])
     rows = api(conn, users["admin"], "rv_audit", cat["cid"])
     assert [(r["action"], r["by"], r["level"]) for r in rows] == [
         ("claim", "r1@t.example", 1), ("update", "r1@t.example", 1), ("finish", "r1@t.example", 1),
-        ("claim", "r2@t.example", 2)]
+        ("assign_level2", "admin@t.example", 2), ("claim", "r2@t.example", 2)]
     assert api(conn, users["admin"], "rv_audit", 424242) == []
     shared = conn.execute("select action, user_id from review_log where catalog_id is null").fetchall()
     assert shared == [("add_category", users["r1"])] and kitchen["name"] == "Kitchen"
@@ -686,21 +704,23 @@ def test_the_audit_names_who_did_what(conn, users, cat):
 
 # ---- storage policy -----------------------------------------------------------------------------
 
-def test_only_active_users_can_read_catalogue_pdfs(conn, users):
+def test_only_people_who_can_see_a_catalogue_can_read_its_pdf(conn, users, cat):
     """Runs on the plain-Postgres stand-in for storage.objects; on a real Supabase project the policy is
     created the same way but that table is not ours to fill, so the check is skipped."""
     columns = conn.execute("select count(*) from information_schema.columns where table_schema = 'storage' and table_name = 'objects'").fetchone()[0]
     if not columns or columns > 3:
         pytest.skip("storage.objects is not the test stand-in")
     conn.execute("delete from storage.objects")
-    conn.execute("insert into storage.objects (bucket_id, name) values ('catalogs', 'pdfs/a.pdf'), ('other', 'x.pdf')")
+    conn.execute("insert into storage.objects (bucket_id, name) values ('catalogs', 'pdfs/x.pdf'), ('other', 'pdfs/x.pdf')")
     try:
         def visible(who):
             with as_user(conn, who):
                 return [r[0] for r in conn.execute("select name from storage.objects order by name")]
-        assert visible(users["r1"]) == ["pdfs/a.pdf"]
-        assert visible(users["admin"]) == ["pdfs/a.pdf"]
+        assert visible(users["r1"]) == ["pdfs/x.pdf"]               # shared on Acme
+        assert visible(users["admin"]) == ["pdfs/x.pdf"]
         assert visible(users["stranger"]) == [] and visible(users["gone"]) == []
         assert visible(None) == []
+        conn.execute("delete from document_share where user_id = %s", (users["r3"],))
+        assert visible(users["r3"]) == []                             # active, but no longer shared
     finally:
         conn.execute("delete from storage.objects")

@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import type { Session } from "@supabase/supabase-js";
 import { supabase, type Catalog } from "@/lib/supabase";
 
@@ -24,6 +25,8 @@ export default function Home() {
   const [error, setError] = useState("");
   const [me, setMe] = useState<Me | null>(null);
   const [catalogs, setCatalogs] = useState<Catalog[]>([]);
+  const router = useRouter();
+  const signedInNow = useRef(false);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -58,12 +61,30 @@ export default function Home() {
     }
   }, [session, load]);
 
+  // Right after sign-in, staff go to their dashboard and admins to the admin dashboard. The catalogue list
+  // stays here too, reached from those pages.
+  useEffect(() => {
+    if (me && signedInNow.current) {
+      signedInNow.current = false;
+      router.replace(me.role === "admin" ? "/admin" : "/dashboard");
+    }
+  }, [me, router]);
+
   async function signIn(e: React.FormEvent) {
     e.preventDefault();
     setError("");
     const { error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) setError(error.message);
+    else signedInNow.current = true;
     setPassword("");
+  }
+
+  // The same recovery email the admins send; the link opens /reset, where the person picks a password.
+  async function forgot() {
+    setError("");
+    if (!email) return setError("Type your email above, then choose Forgot password.");
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: `${window.location.origin}/reset` });
+    setError(error ? error.message : "If that email has an account, a reset link is on its way.");
   }
 
   if (!ready) return null;
@@ -84,6 +105,7 @@ export default function Home() {
               <input id="password" className="input" type="password" placeholder="Enter password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </div>
             <button className="btn primary" type="submit">Sign in</button>
+            <button className="btn" type="button" onClick={forgot}>Forgot password?</button>
             {error && <p role="alert" style={{ margin: 0, color: "var(--danger)" }}>{error}</p>}
           </form>
         </div>
@@ -95,6 +117,7 @@ export default function Home() {
       <header className="topbar">
         <h1>Catalogue review</h1>
         <span className="spacer" />
+        {me && <Link className="btn small" href={me.role === "admin" ? "/admin" : "/dashboard"}>{me.role === "admin" ? "Admin dashboard" : "My dashboard"}</Link>}
         <span className="muted">{me ? me.email : session.user.email}</span>
         {me && <span className="badge">{me.role}</span>}
         <button className="btn small" onClick={() => supabase.auth.signOut()}>Sign out</button>
